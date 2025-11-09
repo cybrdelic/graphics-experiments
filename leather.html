@@ -78,6 +78,24 @@
             "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.152.2/examples/jsm/"
         }}
     </script>
+    <style>
+        .preset-btn {
+            padding: 5px 10px;
+            margin: 2px;
+            cursor: pointer;
+            background: #444;
+            border: 1px solid #666;
+            color: white;
+            border-radius: 3px;
+        }
+        .preset-btn:hover {
+            background: #555;
+        }
+        .preset-btn.active {
+            background: #0066cc;
+            border-color: #0088ff;
+        }
+    </style>
 </head>
 
 <body>
@@ -171,17 +189,40 @@
         <input type="range" id="cam-rot-y" min="-3.14" max="3.14" step="0.1" value="0">
         <label for="cam-rot-z">Rot Z:</label>
         <input type="range" id="cam-rot-z" min="-3.14" max="3.14" step="0.1" value="0">
+
+        <!-- Material Presets -->
+        <div style="width: 100%; border-top: 1px solid #666; margin-top: 5px; padding-top: 5px;">
+            <label>Material Presets:</label>
+            <button class="preset-btn" data-preset="vintage">Vintage</button>
+            <button class="preset-btn" data-preset="polished">Polished</button>
+            <button class="preset-btn" data-preset="suede">Suede</button>
+            <button class="preset-btn" data-preset="patent">Patent</button>
+        </div>
+
+        <!-- Wind Controls -->
+        <label for="wind-enabled">Wind:</label>
+        <input type="checkbox" id="wind-enabled">
+        <label for="wind-strength">Wind Strength:</label>
+        <input type="range" id="wind-strength" min="0" max="5" step="0.1" value="1" disabled>
+
+        <!-- Export -->
+        <button id="screenshot-btn" style="padding: 5px 15px; cursor: pointer; background: #0066cc; border: 1px solid #0088ff; color: white; border-radius: 3px;">📸 Screenshot</button>
     </div>
     <div id="loading-indicator">Loading textures...</div>
     <script type="module">
         import * as THREE from 'three';
         import { ParametricGeometry } from 'three/addons/geometries/ParametricGeometry.js';
         import { RGBELoader } from 'three/addons/loaders/RGBELoader.js';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+        // Performance flags
+        const isMobile = /iPhone|iPad|Android/i.test(navigator.userAgent);
+        const maxAnisotropy = Math.min(16, isMobile ? 4 : 16);
 
         // Scene Setup
         const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
         renderer.setSize(window.innerWidth, window.innerHeight);
-        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, isMobile ? 2 : 3));
         renderer.shadowMap.enabled = true;
         renderer.toneMapping = THREE.ACESFilmicToneMapping;
         renderer.toneMappingExposure = 1;
@@ -191,6 +232,31 @@
         const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 1000);
         camera.position.set(0, 0, 20);
         camera.lookAt(0, 0, 0);
+
+        // Orbit Controls
+        const controls = new OrbitControls(camera, renderer.domElement);
+        controls.enableDamping = true;
+        controls.dampingFactor = 0.05;
+        controls.enablePan = false;
+        controls.minDistance = 5;
+        controls.maxDistance = 50;
+
+        // Track camera interaction for physics optimization
+        controls.addEventListener('start', () => {
+            if (typeof lastInteractionTime !== 'undefined') lastInteractionTime = Date.now();
+        });
+        controls.addEventListener('change', () => {
+            if (typeof lastInteractionTime !== 'undefined') lastInteractionTime = Date.now();
+        });
+
+        // Object pooling for Vector3
+        const tempVec3Pool = Array.from({length: 20}, () => new THREE.Vector3());
+        let poolIndex = 0;
+        const getTempVec3 = () => {
+            const vec = tempVec3Pool[poolIndex];
+            poolIndex = (poolIndex + 1) % tempVec3Pool.length;
+            return vec;
+        };
 
         // Lighting (Initial Setup with Reduced Intensity)
         const ambientLight = new THREE.AmbientLight(0xffffff, 0.2);
@@ -218,15 +284,21 @@
                 pmremGenerator.dispose();
             });
 
-        // Cloth Setup
+        // Cloth Setup (Mobile-aware segment count)
         const fovRad = camera.fov * Math.PI / 180;
         const frustH = 2 * camera.position.z * Math.tan(fovRad / 2);
-        const WIDTH = frustH * (window.innerWidth / window.innerHeight), HEIGHT = frustH, SEGMENTS = 60;
+        const WIDTH = frustH * (window.innerWidth / window.innerHeight), HEIGHT = frustH, SEGMENTS = isMobile ? 40 : 60;
         const REST = WIDTH / SEGMENTS * 0.95;
         const TIMESTEP = 0.018, TIMESTEP_SQ = TIMESTEP * TIMESTEP, DAMPING = 0.1, MASS = 0.1;
         const GRAVITY = new THREE.Vector3(0, -9.81, 0).multiplyScalar(MASS);
         const BASE_SPHERE_R = REST * 2;
         let SPHERE_R = BASE_SPHERE_R;
+
+        // Wind simulation
+        const WIND = new THREE.Vector3(0, 0, 0);
+        let windTime = 0;
+        let windEnabled = false;
+        let windStrength = 1.0;
 
         // Noise Functions
         function fade(t) { return t * t * t * (t * (t * 6 - 15) + 10); }
@@ -601,16 +673,22 @@
             }
         };
 
-        // Color Picker
+        // Color Picker (with debouncing)
+        let colorChangeTimeout;
         document.getElementById('leather-color-picker').addEventListener('input', e => {
             leatherMat.color.set(e.target.value);
-            const lod = textureLODs[currentLODLevel];
-            if (lod.albedoMap) lod.albedoMap.dispose();
-            lod.albedoMap = makeTexture(lod.size, () => makeLeatherAlbedoMap(leatherMat.color, lod.size, leatherPerm, lod.lodScale));
-            leatherMat.map = lod.albedoMap;
             leatherMat.needsUpdate = true;
-            pendingTasks.push(...Object.keys(textureLODs).filter(l => l !== currentLODLevel).map(level => ({ type: 'albedo', level })));
-            processNextTask();
+
+            clearTimeout(colorChangeTimeout);
+            colorChangeTimeout = setTimeout(() => {
+                const lod = textureLODs[currentLODLevel];
+                if (lod.albedoMap) lod.albedoMap.dispose();
+                lod.albedoMap = makeTexture(lod.size, () => makeLeatherAlbedoMap(leatherMat.color, lod.size, leatherPerm, lod.lodScale));
+                leatherMat.map = lod.albedoMap;
+                leatherMat.needsUpdate = true;
+                pendingTasks.push(...Object.keys(textureLODs).filter(l => l !== currentLODLevel).map(level => ({ type: 'albedo', level })));
+                processNextTask();
+            }, 300); // Wait 300ms after user stops changing color
         });
 
         // Lighting Presets (Adjusted for HDRI)
@@ -809,44 +887,183 @@
             camera.lookAt(0, 0, 0);
         });
 
-        // Interaction
+        // Interaction (with throttling)
         const raycaster = new THREE.Raycaster(), pointer = new THREE.Vector2(), sphereCenter = new THREE.Vector3();
         let dragged = null, dragPlane = new THREE.Plane(), dragIntersect = new THREE.Vector3();
+        let lastRaycastTime = 0;
+        let lastInteractionTime = 0;
+        const RAYCAST_INTERVAL = 16; // ~60fps max
+        const IDLE_THRESHOLD = 2000; // 2 seconds
+
         window.addEventListener('pointermove', e => {
             pointer.set((e.clientX / window.innerWidth) * 2 - 1, -(e.clientY / window.innerHeight) * 2 + 1);
+
+            const now = Date.now();
             if (dragged !== null && !isLoadingTextures) {
+                if (now - lastRaycastTime < RAYCAST_INTERVAL) return;
+                lastRaycastTime = now;
+                lastInteractionTime = now;
+
                 raycaster.setFromCamera(pointer, camera);
                 if (raycaster.intersectObject(clothMesh).length) sphereCenter.copy(raycaster.ray.intersectPlane(dragPlane, dragIntersect));
             }
         });
+
         window.addEventListener('pointerdown', e => {
             if (isLoadingTextures) return;
+            lastInteractionTime = Date.now();
             raycaster.setFromCamera(pointer, camera);
             const hits = raycaster.intersectObject(clothMesh);
             if (hits.length) {
-                dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(new THREE.Vector3()).negate(), hits[0].point);
+                dragPlane.setFromNormalAndCoplanarPoint(camera.getWorldDirection(getTempVec3()).negate(), hits[0].point);
                 dragged = particles.reduce((min, p, i) => { const d = p.position.distanceTo(hits[0].point); return d < min.d ? { d, i } : min; }, { d: Infinity, i: 0 }).i;
                 sphereCenter.copy(raycaster.ray.intersectPlane(dragPlane, dragIntersect));
             }
         });
-        window.addEventListener('pointerup', () => dragged = null);
 
-        // Animation
+        window.addEventListener('pointerup', () => {
+            dragged = null;
+            lastInteractionTime = Date.now();
+        });
+
+        // Material Presets
+        const materialPresets = {
+            vintage: { color: '#8b4513', roughness: 0.9, transmission: 0.1, clearcoat: 0.1, clearcoatRoughness: 0.9 },
+            polished: { color: '#2c1810', roughness: 0.3, transmission: 0.15, clearcoat: 0.8, clearcoatRoughness: 0.2 },
+            suede: { color: '#a67c52', roughness: 0.95, transmission: 0.05, clearcoat: 0.0, clearcoatRoughness: 1.0 },
+            patent: { color: '#1a0a00', roughness: 0.1, transmission: 0.1, clearcoat: 1.0, clearcoatRoughness: 0.05 }
+        };
+
+        document.querySelectorAll('.preset-btn').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const preset = materialPresets[btn.dataset.preset];
+                leatherMat.color.setStyle(preset.color);
+                leatherMat.roughness = preset.roughness;
+                leatherMat.transmission = preset.transmission;
+                leatherMat.clearcoat = preset.clearcoat;
+                leatherMat.clearcoatRoughness = preset.clearcoatRoughness;
+                leatherMat.needsUpdate = true;
+
+                // Update UI controls
+                document.getElementById('leather-color-picker').value = preset.color;
+                document.getElementById('roughness').value = preset.roughness;
+                document.getElementById('transmission').value = preset.transmission;
+                document.getElementById('clearcoat').value = preset.clearcoat;
+                document.getElementById('clearcoat-roughness').value = preset.clearcoatRoughness;
+
+                // Update active button
+                document.querySelectorAll('.preset-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+
+                // Regenerate textures with new color
+                clearTimeout(colorChangeTimeout);
+                colorChangeTimeout = setTimeout(() => {
+                    const lod = textureLODs[currentLODLevel];
+                    if (lod.albedoMap) lod.albedoMap.dispose();
+                    lod.albedoMap = makeTexture(lod.size, () => makeLeatherAlbedoMap(leatherMat.color, lod.size, leatherPerm, lod.lodScale));
+                    leatherMat.map = lod.albedoMap;
+                    leatherMat.needsUpdate = true;
+                    pendingTasks.push(...Object.keys(textureLODs).filter(l => l !== currentLODLevel).map(level => ({ type: 'albedo', level })));
+                    processNextTask();
+                }, 100);
+            });
+        });
+
+        // Wind Controls
+        document.getElementById('wind-enabled').addEventListener('change', e => {
+            windEnabled = e.target.checked;
+            document.getElementById('wind-strength').disabled = !windEnabled;
+            if (windEnabled) lastInteractionTime = Date.now();
+        });
+
+        document.getElementById('wind-strength').addEventListener('input', e => {
+            windStrength = parseFloat(e.target.value);
+        });
+
+        // Screenshot/Export
+        document.getElementById('screenshot-btn').addEventListener('click', () => {
+            renderer.render(scene, camera);
+            renderer.domElement.toBlob(blob => {
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `leather-simulation-${Date.now()}.png`;
+                a.click();
+                URL.revokeObjectURL(url);
+            });
+        });
+
+        // Animation (optimized with idle detection)
         const updatePhysics = () => {
             if (isLoadingTextures) return;
-            particles.forEach(p => { p.addForce(GRAVITY); p.integrate(TIMESTEP_SQ); });
+
+            // Check if idle (no interaction for IDLE_THRESHOLD ms)
+            const now = Date.now();
+            const isIdle = now - lastInteractionTime > IDLE_THRESHOLD && dragged === null && !windEnabled;
+            if (isIdle) return; // Skip physics when completely idle
+
+            // Update wind
+            if (windEnabled) {
+                windTime += 0.01;
+                WIND.x = Math.sin(windTime * 0.5) * 2 * windStrength;
+                WIND.z = Math.cos(windTime * 0.3) * 1.5 * windStrength;
+                WIND.y = Math.sin(windTime * 0.7) * 0.5 * windStrength;
+            }
+
+            // Apply forces
+            particles.forEach(p => {
+                p.addForce(GRAVITY);
+                if (windEnabled) p.addForce(getTempVec3().copy(WIND).multiplyScalar(MASS * 0.3));
+                p.integrate(TIMESTEP_SQ);
+            });
+
+            // Drag interaction
             if (dragged !== null) particles[dragged].position.copy(particles[dragged].previous.copy(sphereCenter));
-            for (let i = 0; i < 15; i++) constraints.forEach(c => satisfy(particles[c[0]], particles[c[1]], c[2]));
+
+            // Variable constraint iterations (fewer when not dragging)
+            const iterations = dragged !== null ? 15 : (windEnabled ? 10 : 5);
+            for (let i = 0; i < iterations; i++) constraints.forEach(c => satisfy(particles[c[0]], particles[c[1]], c[2]));
+
+            // Self-collision detection (simplified)
+            if (!isMobile) {
+                for (let i = 0; i < particles.length; i += 3) {
+                    for (let j = i + 10; j < particles.length; j += 3) {
+                        const p1 = particles[i], p2 = particles[j];
+                        const dist = p1.position.distanceTo(p2.position);
+                        const minDist = REST * 0.8;
+                        if (dist < minDist && dist > 0.01) {
+                            const correction = getTempVec3().copy(p2.position).sub(p1.position).multiplyScalar((minDist - dist) * 0.5);
+                            p1.position.sub(correction);
+                            p2.position.add(correction);
+                        }
+                    }
+                }
+            }
+
+            // Pin top edge
             pinned.forEach(i => particles[i].position.copy(particles[i].previous.copy(particles[i].original)));
-            particles.forEach((p, i) => clothGeo.attributes.position.setXYZ(i, p.position.x, p.position.y, p.position.z));
-            clothGeo.attributes.position.needsUpdate = true;
-            clothGeo.computeVertexNormals();
+
+            // Update geometry only if needed
+            let needsUpdate = false;
+            particles.forEach((p, i) => {
+                const oldPos = clothGeo.attributes.position;
+                if (oldPos.getX(i) !== p.position.x || oldPos.getY(i) !== p.position.y || oldPos.getZ(i) !== p.position.z) {
+                    clothGeo.attributes.position.setXYZ(i, p.position.x, p.position.y, p.position.z);
+                    needsUpdate = true;
+                }
+            });
+
+            if (needsUpdate) {
+                clothGeo.attributes.position.needsUpdate = true;
+                clothGeo.computeVertexNormals();
+            }
         };
 
         const updatePinchRadius = () => SPHERE_R = clamp(BASE_SPHERE_R / (camera.position.distanceTo(new THREE.Vector3()) / 10), REST * 0.5, REST * 3);
 
         const animate = () => {
             requestAnimationFrame(animate);
+            controls.update(); // Update orbit controls
             updatePhysics();
             updateTextureLOD();
             updatePinchRadius();
