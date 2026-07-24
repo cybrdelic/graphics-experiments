@@ -1,0 +1,34 @@
+name: unpack-causal-tree-lab
+
+on:
+  push:
+    branches:
+      - causal-tree-lab
+
+permissions:
+  contents: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: causal-tree-lab
+          fetch-depth: 0
+      - name: Expand source bundle
+        run: |
+          unzip -o source_bundle.zip
+          chmod +x scripts/*.sh
+          rm -f source_bundle.zip .github/workflows/unpack.yml
+      - name: Commit expanded codebase
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing to commit"
+          else
+            git commit -m "Expand unified causal tree codebase"
+            git push origin HEAD:causal-tree-lab
+          fi
