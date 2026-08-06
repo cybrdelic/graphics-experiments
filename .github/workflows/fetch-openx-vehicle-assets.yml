@@ -1,0 +1,36 @@
+name: Fetch OpenX vehicle assets
+
+on:
+  push:
+    branches:
+      - car-assets-transfer
+    paths:
+      - .github/workflows/fetch-openx-vehicle-assets.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download published OpenX asset bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 5 --retry-all-errors \
+            'https://github.com/bounverif/openx-assets/releases/download/20250821/openx-assets.zip' \
+            --output openx-assets.zip
+          echo '0aea8934133a25cb70002084fd87745a628d91240699c372408bfc604e687846  openx-assets.zip' | sha256sum --check
+          unzip -t openx-assets.zip
+
+      - name: Upload transport artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openx-assets-20250821
+          path: openx-assets.zip
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
